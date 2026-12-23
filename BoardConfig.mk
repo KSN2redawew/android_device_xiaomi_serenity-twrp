@@ -1,7 +1,5 @@
 #
 # Copyright (C) 2026 The Android Open Source Project
-# Copyright (C) 2026 SebaUbuntu's TWRP device tree generator
-#
 # SPDX-License-Identifier: Apache-2.0
 #
 
@@ -9,8 +7,9 @@ DEVICE_PATH := device/xiaomi/serenity
 
 # For building with minimal manifest
 ALLOW_MISSING_DEPENDENCIES := true
+BUILD_BROKEN_ELF_PREBUILT_PRODUCT_COPY_FILES := true
 
-# A/B support
+# A/B support (matched to A17 ro.vendor.build.ab_ota_partitions)
 AB_OTA_UPDATER := true
 AB_OTA_PARTITIONS += \
     boot \
@@ -23,6 +22,7 @@ AB_OTA_PARTITIONS += \
     product \
     vendor \
     odm \
+    uni_custom \
     vbmeta \
     vendor_boot \
     vendor_dlkm \
@@ -32,7 +32,7 @@ AB_OTA_PARTITIONS += \
     vbmeta_system_ext \
     vbmeta_odm
 
-# vendor_boot configuration
+# vendor_boot configuration (header v4, lz4_legacy)
 TARGET_NO_RECOVERY := true
 TARGET_NO_KERNEL := true
 BOARD_BOOT_HEADER_VERSION := 4
@@ -48,32 +48,25 @@ TARGET_OTA_ASSERT_DEVICE := serenity
 # System as root
 BOARD_SUPPRESS_SECURE_ERASE := true
 
-# Architecture
+# Architecture (A17 vendor is 64-bit only)
 TARGET_ARCH := arm64
 TARGET_ARCH_VARIANT := armv8-a
 TARGET_CPU_ABI := arm64-v8a
-TARGET_CPU_ABI2 := 
+TARGET_CPU_ABI2 :=
 TARGET_CPU_VARIANT := generic
 TARGET_CPU_VARIANT_RUNTIME := generic
-
-TARGET_2ND_ARCH := arm
-TARGET_2ND_ARCH_VARIANT := armv7-a-neon
-TARGET_2ND_CPU_ABI := armeabi-v7a
-TARGET_2ND_CPU_ABI2 := armeabi
-TARGET_2ND_CPU_VARIANT := generic
-TARGET_2ND_CPU_VARIANT_RUNTIME := generic
 
 # Bootloader
 TARGET_BOOTLOADER_BOARD_NAME := serenity
 TARGET_NO_BOOTLOADER := true
-BOARD_KERNEL_IMAGE_NAME = Image
+BOARD_KERNEL_IMAGE_NAME := Image
 
 # Display
 TARGET_SCREEN_DENSITY := 320
 
-# MKBOOTIMG parameters from the original vendor_boot
+# MKBOOTIMG parameters from Serenity-a17 vendor_boot
 BOARD_VENDOR_BASE := 0x00000000
-BOARD_KERNEL_CMDLINE := console=ttyS1,115200n8 bootconfig bootconfig
+BOARD_KERNEL_CMDLINE := console=ttyS1,115200n8 bootconfig erofs.reserved_pages=64 bootconfig
 BOARD_KERNEL_PAGESIZE := 4096
 BOARD_RAMDISK_OFFSET := 0x05400000
 BOARD_KERNEL_OFFSET := 0x00008000
@@ -102,9 +95,17 @@ BOARD_VENDORIMAGE_FILE_SYSTEM_TYPE := erofs
 BOARD_USERDATAIMAGE_FILE_SYSTEM_TYPE := f2fs
 BOARD_SUPER_PARTITION_SIZE := 5368709120
 BOARD_SUPER_PARTITION_GROUPS := xiaomi_dynamic_partitions
-# Android 12.1 cannot build system_dlkm images. The stock partition remains
-# exposed to recovery through fstab/twrp.flags, but is not a build target.
-BOARD_XIAOMI_DYNAMIC_PARTITIONS_PARTITION_LIST := system system_ext vendor odm product vendor_dlkm
+# Note: uni_custom is a vendor-specific dynamic partition not recognized by
+# Soong fsgen for building super images. It remains exposed in recovery.fstab,
+# first_stage_ramdisk/fstab.serenity, twrp.flags, and AB_OTA_PARTITIONS.
+BOARD_XIAOMI_DYNAMIC_PARTITIONS_PARTITION_LIST := \
+    system \
+    system_ext \
+    vendor \
+    odm \
+    product \
+    vendor_dlkm \
+    system_dlkm
 BOARD_XIAOMI_DYNAMIC_PARTITIONS_SIZE := 5364514816
 
 # DTB
@@ -129,24 +130,26 @@ TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/recovery/root/system/etc/recovery.fstab
 TARGET_USERIMAGES_USE_EXT4 := true
 TARGET_USERIMAGES_USE_F2FS := true
 TARGET_RECOVERY_PIXEL_FORMAT := RGBX_8888
-BOARD_HAS_LARGE_FILESYSTEM := true
 RECOVERY_SDCARD_ON_DATA := true
 TARGET_USE_CUSTOM_LUN_FILE_PATH := /dev/block/loop%d
 TARGET_USES_MKE2FS := true
 
-# Crypto
+# Crypto (A17 vendor: Rust KeyMint AIDL V5 + Gatekeeper AIDL V1)
 TW_INCLUDE_CRYPTO := true
 TW_INCLUDE_CRYPTO_FBE := true
 TW_INCLUDE_FBE_METADATA_DECRYPT := true
 BOARD_USES_METADATA_PARTITION := true
 TW_USE_FSCRYPT_POLICY := 2
 
-# Stock system and vendor have different patch levels. KeyMint checks both
-# independently when opening rollback-resistant metadata key blobs.
-PLATFORM_SECURITY_PATCH := 2026-06-01
-VENDOR_SECURITY_PATCH := 2026-02-01
-PLATFORM_VERSION := 12.1.0
-PLATFORM_VERSION_LAST_STABLE := $(PLATFORM_VERSION)
+# Security patch levels from Serenity-a17 dump:
+# - vendor_boot (A17.0.5.0): ro.build.version.security_patch=2026-11-01
+# - system_a   (A17.0.4.0): ro.build.version.security_patch=2026-10-01
+# - vendor_a   (A17.0.4.0/5.0): ro.vendor.build.security_patch=2026-11-05
+# If decrypting A17.0.4.0 userdata, change PLATFORM_SECURITY_PATCH to 2026-10-01
+# and match it in init.recovery.serenity.rc.
+PLATFORM_SECURITY_PATCH := 2026-11-01
+VENDOR_SECURITY_PATCH := 2026-11-05
+TW_OVERRIDE_SYSTEM_PROPS := "ro.build.version.release=17;ro.build.version.security_patch=2026-11-01;ro.vendor.build.security_patch=2026-11-05"
 
 # TWRP Configuration
 TW_FRAMERATE := 60
@@ -154,7 +157,6 @@ TW_THEME := portrait_hdpi
 TW_EXTRA_LANGUAGES := true
 TW_INPUT_BLACKLIST := "hbtp_vm"
 TW_USE_TOOLBOX := true
-TW_USE_LEGACY_BATTERY_SERVICES := true
 TW_BRIGHTNESS_PATH := "/sys/class/backlight/sprd_backlight/brightness"
 TW_MAX_BRIGHTNESS := 4095
 TW_CUSTOM_CPU_TEMP_PATH := "/sys/class/thermal/thermal_zone1/temp"
@@ -184,9 +186,4 @@ TARGET_USES_LOGD := true
 TWRP_EVENT_LOGGING := true
 
 # Version
-TW_DEVICE_VERSION := KSN | Zyrexen
-
-# Gatekeeper is built by device.mk; the stock Trusty libraries are already
-# carried under recovery/root/vendor/lib64 for the vendor HAL namespace.
-TW_RECOVERY_ADDITIONAL_RELINK_LIBRARY_FILES += \
-    $(TARGET_OUT_SHARED_LIBRARIES)/libgatekeeper.so
+TW_DEVICE_VERSION := KSN | A17

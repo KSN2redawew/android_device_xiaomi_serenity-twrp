@@ -1,4 +1,4 @@
-# Board-specific recovery init
+# Board-specific recovery init for Serenity (Android 17 vendor, TWRP A16)
 import /init.recovery.common.rc
 
 on early-init
@@ -8,54 +8,54 @@ on fs
     setprop crypto.ready 1
 
 on boot
-    start boot-hal-1-2
-    start vendor.sprd.boot-hal-1-2
-    start health-hal-2-1
+    start servicemanager
+    start vendor.boot-default
+    start vendor.sprd.boot-aidl-V1-recovery
+    start vendor.health-default
 
-on property:hwservicemanager.ready=true
-    # The stock Android 15 KeyMint binds its key blobs to the configured OS
-    # version and system security patch. PBRP is based on Android 12.1, so
-    # advertise the stock values before KeyMint opens the metadata key.
-    exec_start set-keymint-os-version
-    exec_start set-keymint-os-patch
+on property:crypto.ready=1 && property:servicemanager.ready=true
+    # Advertise stock A17 OS version and patch levels before Rust KeyMint
+    # initializes so rollback-resistant metadata key blobs validate cleanly.
+    # NOTE: vendor_boot (A17.0.5.0) = 2026-11-01; system_a (A17.0.4.0) = 2026-10-01.
+    exec_start set-keymint-props
 
-    # KeyMint/Gatekeeper register as AIDL/HIDL services, so they must start
-    # only after hwservicemanager is up. Keystore2 (started on late-init by its
-    # own /system/etc/init/keystore2.rc) waits up to 5s for KeyMint; starting
-    # here is early enough and fixes the previous NAME_NOT_FOUND panic.
-    start vendor.keymint-unisoc-2.0
-    start vendor.gatekeeper-1-0
+    start vendor.keymint-unisoc
+    start vendor.gatekeeper_default
 
-# Keystore2 is started by /system/etc/init/keystore2.rc on late-init.
-# Do not redefine it here: duplicate service definitions are rejected by init.
-
-service set-keymint-os-version /system/bin/resetprop ro.build.version.release 15
+service set-keymint-props /system/bin/sh -c "\
+    /system/bin/resetprop ro.build.version.release 17; \
+    /system/bin/resetprop ro.build.version.security_patch 2026-11-01; \
+    /system/bin/resetprop ro.vendor.build.security_patch 2026-11-05"
     user root
     group root
     disabled
     oneshot
     seclabel u:r:recovery:s0
 
-service set-keymint-os-patch /system/bin/resetprop ro.build.version.security_patch 2026-06-01
-    user root
-    group root
-    disabled
-    oneshot
-    seclabel u:r:recovery:s0
-
-service vendor.keymint-unisoc-2.0 /vendor/bin/hw/android.hardware.security.keymint@2.0-unisoc.service.trusty
+service vendor.keymint-unisoc /vendor/bin/hw/android.hardware.security.keymint-unisoc.service.trusty --dev /dev/trusty-ipc-dev0
     class early_hal
     user system
     group system drmrpc
-    # Recovery's linker config searches only /system/lib64 by default. Keep
-    # the stock KeyMint ABI together by preferring its vendor libraries.
-    setenv LD_LIBRARY_PATH /vendor/lib64:/system/lib64
+    interface aidl android.hardware.security.keymint.IKeyMintDevice/default
+    interface aidl android.hardware.security.keymint.IRemotelyProvisionedComponent/default
+    interface aidl android.hardware.security.secureclock.ISecureClock/default
+    interface aidl android.hardware.security.sharedsecret.ISharedSecret/default
     disabled
     seclabel u:r:recovery:s0
 
-service vendor.gatekeeper-1-0 /vendor/bin/hw/android.hardware.gatekeeper@1.0-service.trusty
+service vendor.sprd.boot-aidl-V1-recovery /system/bin/hw/vendor.sprd.hardware.boot-service.default_recovery
+    class early_hal
+    user root
+    group root
+    interface aidl vendor.sprd.hardware.boot.IUniBootControl/default
+    disabled
+    seclabel u:r:recovery:s0
+
+service vendor.gatekeeper_default /vendor/bin/hw/android.hardware.gatekeeper-service.trusty --dev /dev/trusty-ipc-dev0
     class hal
     user system
     group system
+    interface aidl android.hardware.gatekeeper.IGatekeeper/default
+    setenv LD_LIBRARY_PATH /vendor/lib64:/system/lib64
     disabled
     seclabel u:r:recovery:s0

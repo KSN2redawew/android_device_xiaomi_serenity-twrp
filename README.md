@@ -1,196 +1,45 @@
-# Pitch Black Recovery device tree for Redmi A5 (serenity)
+# TWRP Device Tree for Redmi A5 (serenity) — Android 17 Vendor
 
-Ported from [KSN2redawew/android_device_xiaomi_serenity-twrp](https://github.com/KSN2redawew/android_device_xiaomi_serenity-twrp) to the Pitch Black Recovery Project.
+Ported from `KSN2redawew/android_device_xiaomi_serenity-twrp` (A15/vendor A13) to Android 17 vendor (`F:\fowa\Serenity-a17`), targeting the **TWRP A16** build branch (`twrp_serenity-eng`).
 
-## Thanks
+## What changed vs the old A15 tree
 
-[rtyutechstudio](https://github.com/rtyutechstudio) for patch drm
+### 1. Decryption (why the old A14/A15 patches broke)
+- The old tree was hacked around **PBRP Android 12.1** using HIDL `gatekeeper@1.0`, C++ `keymint@2.0`, `hwservicemanager`, `libcxx_verbose_abort.patch`, `vold_android15_keyblob.patch` (which blindly forced `createOperation(..., true)`), and `vold_recovery_fscrypt_keyring.patch`.
+- **Android 17 vendor** ships:
+  - **Rust KeyMint AIDL V5**: `/vendor/bin/hw/android.hardware.security.keymint-unisoc.service.trusty` (statically linked — only needs `libbinder_ndk.so`, `liblog.so`, `libc.so`!).
+  - **AIDL Gatekeeper V1**: `/vendor/bin/hw/android.hardware.gatekeeper-service.trusty` (+ 10 transitive vendor libs in `recovery/root/vendor/lib64`).
+  - Both Trusty TA blobs: `keymint.elf` and `gatekeeper.elf` in `recovery/root/vendor/firmware/`.
+- `init.recovery.serenity.rc` now triggers on `servicemanager.ready=true` (not `hwservicemanager`), passes `--dev /dev/trusty-ipc-dev0`, declares AIDL interfaces, and sets stock A17 props via `resetprop` before KeyMint starts.
+- **No `vold` or `libcxx` patches are needed on TWRP A16.** Do NOT apply the old `libcxx_verbose_abort.patch`, `vold_android15_keyblob.patch`, or `vold_recovery_fscrypt_keyring.patch` on TWRP A16.
 
-[Zyrexen](https://github.com/Zyrexen) for fstab and test twrp
+> **Security patch mismatch note:** In `F:\fowa\Serenity-a17`, `vendor_boot/ramdisk/prop.default` is from `A17.0.5.0.XGWMIXM` (`2026-11-01`), while `system_a/system/build.prop` is from `A17.0.4.0.XGWMIXM` (`2026-10-01`). Vendor patch is `2026-11-05` in both. Default is set to `2026-11-01`. If decrypting `A17.0.4.0` userdata fails with key patch mismatch, change `2026-11-01` -> `2026-10-01` in `BoardConfig.mk` and `recovery/root/init.recovery.serenity.rc`.
 
-[Chillax](https://github.com/Chillax1143) Big Thanks (fixed full device tree and porting to PBRP)
+### 2. Kernel, DTB, Modules, Partitions
+- `prebuilt/dtb.img`: updated from `vendor_boot/dtb` (146,658 bytes).
+- `BOARD_KERNEL_CMDLINE`: added `erofs.reserved_pages=64` from A17 `vendor_boot/header`.
+- `recovery/root/lib/modules/`: all 152+ modules from A17 `vendor_boot/ramdisk/lib/modules/`, plus `hq_tp.ko`, `sprd_touchscreen_ts.ko`, `focaltech_ft8057_spi_ts.ko`, `novatek_nt36528a_spi_ts.ko`, `omnivision_tcm_td4160_ts.ko` from `vendor_dlkm_a/lib/modules/` (appended to `modules.load.recovery` and `modules.dep`).
+- `recovery/root/vendor/firmware/`: touchscreen firmware copied from `odm_a/firmware/` + `keymint.elf` and `gatekeeper.elf` from `vendor_a/firmware/`.
+- Partitions: added `uni_custom` and `system_dlkm` to dynamic partition list, `AB_OTA_PARTITIONS`, `recovery.fstab`, `first_stage_ramdisk/fstab.serenity`, and `twrp.flags`.
+- fstab updated with A17 f2fs `compress_extension` / `fscompress` flags.
+- 64-bit only (`core_64_bit_only.mk`), matching A17 vendor (`abilist=arm64-v8a`).
+- Boot/Health HALs updated to AIDL recovery services (`android.hardware.boot-service.default_recovery`, `vendor.sprd.hardware.boot-service.default_recovery`, `android.hardware.health-service.example_recovery`).
 
-[danilaim](https://github.com/danilaim) Tester
-
-## Build it yourself
-
-### 1. Download the PBRP source and device tree
-
-```shell
-mkdir -p ~/pbrp
-cd ~/pbrp
-
-repo init -u https://github.com/PitchBlackRecoveryProject/manifest_pb.git -b android-12.1
-repo sync
-
-git clone --depth=1 https://github.com/KSN2redawew/android_device_xiaomi_serenity-twrp device/xiaomi/serenity
-```
-
-All commands below must be run from the Android source root (`~/pbrp`), not
-from inside `device/xiaomi/serenity`.
-
-### 2. Install the recovery patches
-
-The device tree contains one replacement source file and four patches:
-
-- `graphics_drm.cpp` adds the DRM/minui changes required by this display.
-- `libcxx_verbose_abort.patch` provides the newer libc++ ABI symbol required
-  by the stock Android 15 KeyMint libraries.
-- `vold_android15_keyblob.patch` enables KeyMint key-blob upgrades and fixes
-  handling of a successful operation that did not return an upgraded blob.
-- `vold_recovery_fscrypt_keyring.patch` creates the missing recovery fscrypt
-  session keyring so that FBE keys are not incorrectly retried as wrapped keys.
-- `pbrp_theme_xml.patch` repairs malformed XML in the upstream PBRP theme so
-  Android's checked `PRODUCT_COPY_FILES` rules can package `/twres`.
-
-Apply them in this order:
-
-```shell
-cd ~/pbrp
-
-cp device/xiaomi/serenity/patch/graphics_drm.cpp bootable/recovery/minuitwrp/graphics_drm.cpp
-
-git apply --check device/xiaomi/serenity/patch/libcxx_verbose_abort.patch
-git apply device/xiaomi/serenity/patch/libcxx_verbose_abort.patch
-
-git apply --check device/xiaomi/serenity/patch/vold_android15_keyblob.patch
-git apply device/xiaomi/serenity/patch/vold_android15_keyblob.patch
-
-git apply --check device/xiaomi/serenity/patch/vold_recovery_fscrypt_keyring.patch
-git apply device/xiaomi/serenity/patch/vold_recovery_fscrypt_keyring.patch
-
-git apply --check device/xiaomi/serenity/patch/pbrp_theme_xml.patch
-git apply device/xiaomi/serenity/patch/pbrp_theme_xml.patch
-```
-
-Do not apply a patch twice. To check whether all three patches are already
-installed, run:
-
-```shell
-cd ~/pbrp
-
-git apply --reverse --check device/xiaomi/serenity/patch/libcxx_verbose_abort.patch &&
-    echo "libcxx patch: applied"
-
-git apply --reverse --check device/xiaomi/serenity/patch/vold_android15_keyblob.patch &&
-    echo "Android 15 vold patch: applied"
-
-git apply --reverse --check device/xiaomi/serenity/patch/vold_recovery_fscrypt_keyring.patch &&
-    echo "fscrypt keyring patch: applied"
-
-git apply --reverse --check device/xiaomi/serenity/patch/pbrp_theme_xml.patch &&
-    echo "PBRP theme XML patch: applied"
-
-cmp device/xiaomi/serenity/patch/graphics_drm.cpp \
-    bootable/recovery/minuitwrp/graphics_drm.cpp &&
-    echo "DRM source: installed"
-```
-
-If `git apply --check` fails but the matching `git apply --reverse --check`
-succeeds, that patch is already installed. If both checks fail, the upstream
-source changed and the patch must be rebased instead of being forced.
-
-### 3. Build vendor_boot
-
-```shell
-cd ~/pbrp
+### 3. Build
+```bash
 source build/envsetup.sh
-lunch pb_serenity-eng
+lunch twrp_serenity-eng
 m vendorbootimage
 ```
+Output: `out/target/product/serenity/vendor_boot.img`
 
-The resulting image is:
+If the display has DRM/minui issues on TWRP A16, `patch/graphics_drm.cpp` is kept as a reference from the old tree.
 
-```text
-out/target/product/serenity/vendor_boot.img
-```
-
-Before flashing, verify both the recovery executable and the PBRP theme.
-The recovery executable must be a non-empty ARM64 ELF file; otherwise init
-fails with `Exec format error` and the phone remains on the Mi logo:
-
-```shell
-test -s out/target/product/serenity/recovery/root/system/bin/recovery
-file out/target/product/serenity/recovery/root/system/bin/recovery
-test -f out/target/product/serenity/recovery/root/twres/splash.xml
-test -f out/target/product/serenity/recovery/root/twres/ui.xml
-test -f out/target/product/serenity/recovery/root/twres/languages/en.xml
-```
-
-The `file` command must report an `ELF 64-bit ... ARM aarch64` executable and
-all four `test` commands must finish without an error. Missing `/twres` files
-cause the GUI process to crash and restart.
-
-If the recovery executable is empty after an interrupted build or a WSL
-filesystem error, regenerate the installed files from the already-built
-intermediates and repack `vendor_boot.img`:
-
-```shell
-cd ~/pbrp
-source build/envsetup.sh
-lunch pb_serenity-eng
-m installclean
-m vendorbootimage
-```
-
-Run the checks above again before flashing. `m installclean` does not perform a
-full source rebuild; it removes stale installed output so it can be recreated
-from valid intermediates.
-
-An unofficial build may print a harmless `PB_DEVICES` warning while evaluating
-`vendor/pb/config/common.mk`. The device is not registered in the official
-`pb_devices.json`, but this warning does not break the build.
-
-### Updating an existing source tree
-
-After replacing `device/xiaomi/serenity` with a newer copy, install the DRM
-source again and use the checks above before applying patches. `repo sync`
-normally preserves local changes in `external/libcxx` and `system/vold`; do not
-blindly reapply the patches after every sync.
-
-## Features
-
-Works:
-
-- [X] ADB
-- [X] Display
-- [X] Decryption
-- [X] Fastbootd
-- [X] Flashing
-- [X] MTP
-- [X] Sideload
-- [X] USB OTG
-- [X] Touchscreen
-
-## To use it:
-
-```shell
-fastboot getvar current-slot
-# If the current slot is a:
-fastboot flash vendor_boot_a vendor_boot.img
-# If the current slot is b:
-fastboot flash vendor_boot_b vendor_boot.img
-```
-
-Flash the partition matching the current slot. Flashing only `vendor_boot_a`
-while the device is booting slot `b` leaves the old recovery image active.
-
-## Verify a new build
-
-After booting the newly flashed image, verify that the board-specific init file
-and the crypto services are active:
-
-```shell
+### 4. On-device decryption verification
+```bash
 adb shell getprop ro.hardware
-adb shell getprop ro.boot.slot_suffix
-adb shell ps -A | grep -E "keymint|gatekeeper|keystore2"
+adb shell ps -A | grep -E "keymint|gatekeeper|keystore2|servicemanager"
 adb shell service check android.hardware.security.keymint.IKeyMintDevice/default
-adb shell lshal | grep -i gatekeeper
-```
-
-`ro.hardware` must be `serenity`. Save fresh logs before debugging decryption:
-
-```shell
-adb shell logcat -b all -d > logcat-new.txt
-adb shell dmesg > dmesg-new.txt
+adb shell service check android.hardware.gatekeeper.IGatekeeper/default
+adb shell logcat -b all -d | grep -iE "keymint|gatekeeper|vold|fscrypt|keystore"
 ```
