@@ -15,51 +15,33 @@
  */
 
 /*
- * DRM based mode setting test program
- * Copyright 2008 Tungsten Graphics
- *   Jakob Bornecrantz <jakob@tungstengraphics.com>
- * Copyright 2008 Intel Corporation
- *   Jesse Barnes <jesse.barnes@intel.com>
- *
- * Permission is hereby granted, free of charge, to any person obtaining a
- * copy of this software and associated documentation files (the "Software"),
- * to deal in the Software without restriction, including without limitation
- * the rights to use, copy, modify, merge, publish, distribute, sublicense,
- * and/or sell copies of the Software, and to permit persons to whom the
- * Software is furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included in
- * all copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
- * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
- * IN THE SOFTWARE.
+ * Standard DRM atomic-modeset backend matching Unisoc A17 sprdlibminui.so
+ * (MinuiBackendDrm: FB_ID, CRTC_ID, SRC_X/Y/W/H, CRTC_X/Y/W/H, MODE_ID, ACTIVE)
+ * with automatic fallback to legacy drmModeSetCrtc (no infinite poll(-1)).
  */
 
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <stdbool.h>
+#include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/cdefs.h>
 #include <sys/mman.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #include <drm_fourcc.h>
+#include <pixelflinger/pixelflinger.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
-#include "minuitwrp/minui.h"
 #include "graphics.h"
-#include <pixelflinger/pixelflinger.h>
+#include "minuitwrp/minui.h"
 
-#define ARRAY_SIZE(A) (sizeof(A)/sizeof(*(A)))
+#define ARRAY_SIZE(A) (sizeof(A) / sizeof(*(A)))
 
 struct drm_surface {
     GRSurface base;
@@ -67,323 +49,259 @@ struct drm_surface {
     uint32_t handle;
 };
 
-static drm_surface *drm_surfaces[2];
-static int current_buffer;
-static GRSurface *draw_buf = nullptr;
+static drm_surface* drm_surfaces[2] = {nullptr, nullptr};
+static int current_buffer = 0;
+static GRSurface* draw_buf = nullptr;
 
-static drmModeCrtc *main_monitor_crtc;
-static drmModeConnector *main_monitor_connector;
-
+static drmModeCrtc* main_monitor_crtc = nullptr;
+static drmModeConnector* main_monitor_connector = nullptr;
+static int main_crtc_index = -1;
 static int drm_fd = -1;
 
 static bool current_blank_state = true;
+static bool use_atomic = false;
+static uint32_t mode_blob_id = 0;
 
-#if 0
-#define find_prop_id(_res, type, Type, obj_id, prop_name, prop_id)    \
-  do {                                                                \
-    int j = 0;                                                        \
-    int prop_count = 0;                                               \
-    struct Type *obj = NULL;                                          \
-    obj = (_res);                                                     \
-    if (!obj || main_monitor_##type->type##_id != (obj_id)){          \
-      prop_id = 0;                                                    \
-      break;                                                          \
-    }                                                                 \
-    prop_count = (int)obj->props->count_props;                        \
-    for (j = 0; j < prop_count; ++j)                                  \
-      if (!strcmp(obj->props_info[j]->name, (prop_name)))             \
-        break;                                                        \
-    (prop_id) = (j == prop_count)?                                    \
-      0 : obj->props_info[j]->prop_id;                                \
-  } while (0)
+static uint32_t primary_plane_id = 0;
+static uint32_t conn_prop_crtc_id = 0;
+static uint32_t crtc_prop_mode_id = 0;
+static uint32_t crtc_prop_active = 0;
 
-#define add_prop(res, type, Type, id, id_name, id_val) \
-  find_prop_id(res, type, Type, id, id_name, prop_id); \
-  if (prop_id)                                         \
-    drmModeAtomicAddProperty(atomic_req, id, prop_id, id_val);
+static uint32_t plane_prop_fb_id = 0;
+static uint32_t plane_prop_crtc_id = 0;
+static uint32_t plane_prop_src_x = 0;
+static uint32_t plane_prop_src_y = 0;
+static uint32_t plane_prop_src_w = 0;
+static uint32_t plane_prop_src_h = 0;
+static uint32_t plane_prop_crtc_x = 0;
+static uint32_t plane_prop_crtc_y = 0;
+static uint32_t plane_prop_crtc_w = 0;
+static uint32_t plane_prop_crtc_h = 0;
 
-/**
- * enum sde_rm_topology_name - HW resource use case in use by connector
- * @SDE_RM_TOPOLOGY_NONE:                 No topology in use currently
- * @SDE_RM_TOPOLOGY_SINGLEPIPE:           1 LM, 1 PP, 1 INTF/WB
- * @SDE_RM_TOPOLOGY_SINGLEPIPE_DSC:       1 LM, 1 DSC, 1 PP, 1 INTF/WB
- * @SDE_RM_TOPOLOGY_SINGLEPIPE_VDC:       1 LM, 1 VDC, 1 PP, 1 INTF/WB
- * @SDE_RM_TOPOLOGY_DUALPIPE:             2 LM, 2 PP, 2 INTF/WB
- * @SDE_RM_TOPOLOGY_DUALPIPE_DSC:         2 LM, 2 DSC, 2 PP, 2 INTF/WB
- * @SDE_RM_TOPOLOGY_DUALPIPE_3DMERGE:     2 LM, 2 PP, 3DMux, 1 INTF/WB
- * @SDE_RM_TOPOLOGY_DUALPIPE_3DMERGE_DSC: 2 LM, 2 PP, 3DMux, 1 DSC, 1 INTF/WB
- * @SDE_RM_TOPOLOGY_DUALPIPE_3DMERGE_VDC: 2 LM, 2 PP, 3DMux, 1 VDC, 1 INTF/WB
- * @SDE_RM_TOPOLOGY_DUALPIPE_DSCMERGE:    2 LM, 2 PP, 2 DSC Merge, 1 INTF/WB
- * @SDE_RM_TOPOLOGY_PPSPLIT:              1 LM, 2 PPs, 2 INTF/WB
- * @SDE_RM_TOPOLOGY_QUADPIPE_3DMERGE      4 LM, 4 PP, 3DMux, 2 INTF
- * @SDE_RM_TOPOLOGY_QUADPIPE_3DMERGE_DSC  4 LM, 4 PP, 3DMux, 3 DSC, 2 INTF
- * @SDE_RM_TOPOLOGY_QUADPIPE_DSCMERE      4 LM, 4 PP, 4 DSC Merge, 2 INTF
- * @SDE_RM_TOPOLOGY_QUADPIPE_DSC4HSMERGE  4 LM, 4 PP, 4 DSC Merge, 1 INTF
- */
+static void drm_log(const char* fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
 
-static uint32_t get_lm_number(const std::string &topology) {
-  if (topology == "sde_singlepipe") return 1;
-  if (topology == "sde_singlepipe_dsc") return 1;
-  if (topology == "sde_singlepipe_vdc") return 1;
-  if (topology == "sde_dualpipe") return 2;
-  if (topology == "sde_dualpipe_dsc") return 2;
-  if (topology == "sde_dualpipe_vdc") return 2;
-  if (topology == "sde_dualpipemerge") return 2;
-  if (topology == "sde_dualpipemerge_dsc") return 2;
-  if (topology == "sde_dualpipemerge_vdc") return 2;
-  if (topology == "sde_dualpipe_dscmerge") return 2;
-  if (topology == "sde_ppsplit") return 1;
-  if (topology == "sde_quadpipemerge") return 4;
-  if (topology == "sde_quadpipe_3dmerge_dsc") return 4;
-  if (topology == "sde_quadpipe_dscmerge") return 4;
-  if (topology == "sde_quadpipe_dsc4hsmerge") return 4;
-  return DEFAULT_NUM_LMS;
-}
+    printf("minuitwrp_drm: %s", buf);
+    fflush(stdout);
 
-static uint32_t get_topology_lm_number(int fd, uint32_t blob_id) {
-  uint32_t num_lm = DEFAULT_NUM_LMS;
-
-  drmModePropertyBlobRes *blob = drmModeGetPropertyBlob(fd, blob_id);
-  if (!blob) {
-    return num_lm;
-  }
-
-  const char *fmt_str = (const char *)(blob->data);
-  std::stringstream stream(fmt_str);
-  std::string line = {};
-  const std::string topology = "topology=";
-
-  while (std::getline(stream, line)) {
-    if (line.find(topology) != std::string::npos) {
-        num_lm = get_lm_number(std::string(line, topology.length()));
-        break;
+    int kfd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    if (kfd >= 0) {
+        char kbuf[300];
+        int kn = snprintf(kbuf, sizeof(kbuf), "<6>minuitwrp_drm: %s", buf);
+        if (kn > 0) (void)write(kfd, kbuf, kn);
+        close(kfd);
     }
-  }
-
-  drmModeFreePropertyBlob(blob);
-  return num_lm;
 }
 
-static int find_plane_prop_id(uint32_t obj_id, const char *prop_name,
-                              Plane *plane_res) {
-  int i, j = 0;
-  int prop_count = 0;
-  struct Plane *obj = NULL;
+static bool get_prop_id(uint32_t obj_id, uint32_t obj_type, const char* name,
+                        uint32_t* out_id, uint64_t* out_val = nullptr) {
+    drmModeObjectProperties* props = drmModeObjectGetProperties(drm_fd, obj_id, obj_type);
+    if (!props) return false;
 
-  for (i = 0; i < NUM_PLANES; ++i) {
-    obj = &plane_res[i];
-    if (!obj || obj->plane->plane_id != obj_id)
-      continue;
-    prop_count = (int)obj->props->count_props;
-    for (j = 0; j < prop_count; ++j)
-      if (!strcmp(obj->props_info[j]->name, prop_name))
-       return obj->props_info[j]->prop_id;
-    break;
-  }
-
-  return 0;
-}
-
-static int atomic_add_prop_to_plane(Plane *plane_res, drmModeAtomicReq *req,
-                                    uint32_t obj_id, const char *prop_name,
-                                    uint64_t value) {
-  uint32_t prop_id;
-
-  prop_id = find_plane_prop_id(obj_id, prop_name, plane_res);
-  if (prop_id == 0) {
-    printf("Could not find obj_id = %d\n", obj_id);
-    return -EINVAL;
-  }
-
-  if (drmModeAtomicAddProperty(req, obj_id, prop_id, value) < 0) {
-    printf("Could not add prop_id = %d for obj_id %d\n",
-            prop_id, obj_id);
-    return -EINVAL;
-  }
-
-  return 0;
-}
-
-
-
-static int atomic_populate_plane(int plane, drmModeAtomicReqPtr atomic_req) {
-  uint32_t src_x, src_y, src_w, src_h;
-  uint32_t crtc_x, crtc_y, crtc_w, crtc_h;
-  int width = main_monitor_crtc->mode.hdisplay;
-  int height = main_monitor_crtc->mode.vdisplay;
-  int zpos = 0;
-  src_y = 0;
-  src_w = width/number_of_lms;
-  src_h =  height;
-  crtc_y = 0;
-  crtc_w = width/number_of_lms;
-  crtc_h = height;
-
-  src_x = (width/number_of_lms) * plane;
-  crtc_x = (width/number_of_lms) * plane;
-
-  /* populate z-order property required for 4 layer mixer */
-  if (number_of_lms == 4)
-    zpos = plane >> 1;
-
-  atomic_add_prop_to_plane(plane_res, atomic_req,
-                           plane_res[plane].plane->plane_id, "zpos", zpos);
-
-  if (atomic_add_prop_to_plane(plane_res, atomic_req,
-                               plane_res[plane].plane->plane_id, "FB_ID",
-                               drm_surfaces[current_buffer]->fb_id))
-    return -EINVAL;
-
-  if (atomic_add_prop_to_plane(plane_res, atomic_req,
-                               plane_res[plane].plane->plane_id, "SRC_X", src_x << 16))
-    return -EINVAL;
-
-  if (atomic_add_prop_to_plane(plane_res, atomic_req,
-                               plane_res[plane].plane->plane_id, "SRC_Y", src_y << 16))
-    return -EINVAL;
-
-  if (atomic_add_prop_to_plane(plane_res, atomic_req,
-                               plane_res[plane].plane->plane_id, "SRC_W", src_w << 16))
-    return -EINVAL;
-
-  if (atomic_add_prop_to_plane(plane_res, atomic_req,
-                               plane_res[plane].plane->plane_id, "SRC_H", src_h << 16))
-    return -EINVAL;
-
-  if (atomic_add_prop_to_plane(plane_res, atomic_req,
-                               plane_res[plane].plane->plane_id, "CRTC_X", crtc_x))
-    return -EINVAL;
-
-  if (atomic_add_prop_to_plane(plane_res, atomic_req,
-                               plane_res[plane].plane->plane_id, "CRTC_Y", crtc_y))
-    return -EINVAL;
-
-  if (atomic_add_prop_to_plane(plane_res, atomic_req,
-                               plane_res[plane].plane->plane_id, "CRTC_W", crtc_w))
-    return -EINVAL;
-
-  if (atomic_add_prop_to_plane(plane_res, atomic_req,
-                               plane_res[plane].plane->plane_id, "CRTC_H", crtc_h))
-    return -EINVAL;
-
-  if (atomic_add_prop_to_plane(plane_res, atomic_req,
-                               plane_res[plane].plane->plane_id, "CRTC_ID",
-                               main_monitor_crtc->crtc_id))
-    return -EINVAL;
-
-  return 0;
-}
-
-static int teardown_pipeline(drmModeAtomicReqPtr atomic_req) {
-  uint32_t i, prop_id;
-  int ret;
-
-  /* During suspend, tear down pipeline */
-  add_prop(&conn_res, connector, Connector, main_monitor_connector->connector_id, "CRTC_ID", 0);
-  add_prop(&crtc_res, crtc, Crtc, main_monitor_crtc->crtc_id, "MODE_ID", 0);
-  add_prop(&crtc_res, crtc, Crtc, main_monitor_crtc->crtc_id, "ACTIVE", 0);
-
-  for(i = 0; i < number_of_lms; i++) {
-    ret = atomic_add_prop_to_plane(plane_res, atomic_req,
-                                   plane_res[i].plane->plane_id, "CRTC_ID", 0);
-    if (ret < 0) {
-      printf("Failed to tear down plane %d\n", i);
-      return ret;
+    bool found = false;
+    for (uint32_t i = 0; i < props->count_props; i++) {
+        drmModePropertyRes* prop = drmModeGetProperty(drm_fd, props->props[i]);
+        if (!prop) continue;
+        if (strcmp(prop->name, name) == 0) {
+            if (out_id) *out_id = prop->prop_id;
+            if (out_val) *out_val = props->prop_values[i];
+            found = true;
+            drmModeFreeProperty(prop);
+            break;
+        }
+        drmModeFreeProperty(prop);
     }
 
-    if (drmModeAtomicAddProperty(atomic_req, plane_res[i].plane->plane_id, fb_prop_id, 0) < 0) {
-      printf("Failed to add property for plane_id=%d\n", plane_res[i].plane->plane_id);
-      return -EINVAL;
+    drmModeFreeObjectProperties(props);
+    return found;
+}
+
+static bool find_primary_plane() {
+    drmModePlaneRes* plane_res = drmModeGetPlaneResources(drm_fd);
+    if (!plane_res) {
+        drm_log("drmModeGetPlaneResources failed errno=%d (%s)\n", errno, strerror(errno));
+        return false;
     }
-  }
 
-  return 0;
-}
+    uint32_t fallback_plane_id = 0;
+    uint32_t crtc_mask = (main_crtc_index >= 0) ? (1u << main_crtc_index) : 0;
 
-static int drm_disable_crtc(drmModeAtomicReqPtr atomic_req) {
-  return teardown_pipeline(atomic_req);
-}
+    for (uint32_t i = 0; i < plane_res->count_planes; i++) {
+        drmModePlane* plane = drmModeGetPlane(drm_fd, plane_res->planes[i]);
+        if (!plane) continue;
 
-static int setup_pipeline(drmModeAtomicReqPtr atomic_req) {
-  uint32_t i, prop_id;
-  int ret;
-
-  for(i = 0; i < number_of_lms; i++) {
-    add_prop(&conn_res, connector, Connector, main_monitor_connector->connector_id,
-         "CRTC_ID", main_monitor_crtc->crtc_id);
-    add_prop(&crtc_res, crtc, Crtc, main_monitor_crtc->crtc_id, "MODE_ID", crtc_res.mode_blob_id);
-    add_prop(&crtc_res, crtc, Crtc, main_monitor_crtc->crtc_id, "ACTIVE", 1);
-  }
-
-  /* Setup planes */
-  for(i = 0; i < number_of_lms; i++) {
-    ret = atomic_populate_plane(i, atomic_req);
-    if (ret < 0) {
-      printf("Error populating plane_id = %d\n", plane_res[i].plane->plane_id);
-      return ret;
+        bool compat = (crtc_mask == 0) || (plane->possible_crtcs & crtc_mask);
+        if (compat) {
+            uint64_t type_val = 0;
+            if (get_prop_id(plane->plane_id, DRM_MODE_OBJECT_PLANE, "type", nullptr, &type_val)) {
+                if (type_val == DRM_PLANE_TYPE_PRIMARY) {
+                    primary_plane_id = plane->plane_id;
+                    drmModeFreePlane(plane);
+                    break;
+                }
+            }
+            if (!fallback_plane_id) fallback_plane_id = plane->plane_id;
+        }
+        drmModeFreePlane(plane);
     }
-  }
 
-  return 0;
+    drmModeFreePlaneResources(plane_res);
 
+    if (!primary_plane_id) primary_plane_id = fallback_plane_id;
+    if (!primary_plane_id) {
+        drm_log("no compatible plane found for crtc_index=%d\n", main_crtc_index);
+        return false;
+    }
+
+    bool ok = true;
+    ok &= get_prop_id(main_monitor_connector->connector_id, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID", &conn_prop_crtc_id);
+    ok &= get_prop_id(main_monitor_crtc->crtc_id, DRM_MODE_OBJECT_CRTC, "MODE_ID", &crtc_prop_mode_id);
+    ok &= get_prop_id(main_monitor_crtc->crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE", &crtc_prop_active);
+
+    ok &= get_prop_id(primary_plane_id, DRM_MODE_OBJECT_PLANE, "FB_ID", &plane_prop_fb_id);
+    ok &= get_prop_id(primary_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_ID", &plane_prop_crtc_id);
+    ok &= get_prop_id(primary_plane_id, DRM_MODE_OBJECT_PLANE, "SRC_X", &plane_prop_src_x);
+    ok &= get_prop_id(primary_plane_id, DRM_MODE_OBJECT_PLANE, "SRC_Y", &plane_prop_src_y);
+    ok &= get_prop_id(primary_plane_id, DRM_MODE_OBJECT_PLANE, "SRC_W", &plane_prop_src_w);
+    ok &= get_prop_id(primary_plane_id, DRM_MODE_OBJECT_PLANE, "SRC_H", &plane_prop_src_h);
+    ok &= get_prop_id(primary_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_X", &plane_prop_crtc_x);
+    ok &= get_prop_id(primary_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_Y", &plane_prop_crtc_y);
+    ok &= get_prop_id(primary_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W", &plane_prop_crtc_w);
+    ok &= get_prop_id(primary_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H", &plane_prop_crtc_h);
+
+    if (!ok) {
+        drm_log("missing required atomic properties on plane=%u\n", primary_plane_id);
+        return false;
+    }
+
+    drm_log("atomic ready: conn=%u crtc=%u(idx=%d) plane=%u\n",
+            main_monitor_connector->connector_id,
+            main_monitor_crtc->crtc_id, main_crtc_index, primary_plane_id);
+    return true;
 }
-static int drm_enable_crtc(drmModeAtomicReqPtr atomic_req) {
-  return setup_pipeline(atomic_req);
+
+static int atomic_add_plane_props(drmModeAtomicReqPtr req, const drm_surface* surface) {
+    uint32_t fb_id = surface ? surface->fb_id : 0;
+    uint32_t crtc_id = surface ? main_monitor_crtc->crtc_id : 0;
+    uint32_t w = surface ? main_monitor_crtc->mode.hdisplay : 0;
+    uint32_t h = surface ? main_monitor_crtc->mode.vdisplay : 0;
+
+    int ret = 0;
+    ret |= drmModeAtomicAddProperty(req, primary_plane_id, plane_prop_fb_id, fb_id);
+    ret |= drmModeAtomicAddProperty(req, primary_plane_id, plane_prop_crtc_id, crtc_id);
+    ret |= drmModeAtomicAddProperty(req, primary_plane_id, plane_prop_src_x, 0);
+    ret |= drmModeAtomicAddProperty(req, primary_plane_id, plane_prop_src_y, 0);
+    ret |= drmModeAtomicAddProperty(req, primary_plane_id, plane_prop_src_w, ((uint64_t)w) << 16);
+    ret |= drmModeAtomicAddProperty(req, primary_plane_id, plane_prop_src_h, ((uint64_t)h) << 16);
+    ret |= drmModeAtomicAddProperty(req, primary_plane_id, plane_prop_crtc_x, 0);
+    ret |= drmModeAtomicAddProperty(req, primary_plane_id, plane_prop_crtc_y, 0);
+    ret |= drmModeAtomicAddProperty(req, primary_plane_id, plane_prop_crtc_w, w);
+    ret |= drmModeAtomicAddProperty(req, primary_plane_id, plane_prop_crtc_h, h);
+    return (ret < 0) ? -EINVAL : 0;
 }
-#endif
+
+static int atomic_commit_modeset(const drm_surface* surface, bool enable) {
+    drmModeAtomicReqPtr req = drmModeAtomicAlloc();
+    if (!req) return -ENOMEM;
+
+    int ret = 0;
+    if (enable && surface) {
+        ret |= drmModeAtomicAddProperty(req, main_monitor_connector->connector_id,
+                                        conn_prop_crtc_id, main_monitor_crtc->crtc_id);
+        ret |= drmModeAtomicAddProperty(req, main_monitor_crtc->crtc_id,
+                                        crtc_prop_mode_id, mode_blob_id);
+        ret |= drmModeAtomicAddProperty(req, main_monitor_crtc->crtc_id,
+                                        crtc_prop_active, 1);
+        ret |= atomic_add_plane_props(req, surface);
+    } else {
+        ret |= atomic_add_plane_props(req, nullptr);
+        ret |= drmModeAtomicAddProperty(req, main_monitor_connector->connector_id,
+                                        conn_prop_crtc_id, 0);
+        ret |= drmModeAtomicAddProperty(req, main_monitor_crtc->crtc_id,
+                                        crtc_prop_mode_id, 0);
+        ret |= drmModeAtomicAddProperty(req, main_monitor_crtc->crtc_id,
+                                        crtc_prop_active, 0);
+    }
+
+    if (ret >= 0) {
+        ret = drmModeAtomicCommit(drm_fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+    }
+    drmModeAtomicFree(req);
+    return ret;
+}
+
+static int atomic_commit_flip(const drm_surface* surface) {
+    drmModeAtomicReqPtr req = drmModeAtomicAlloc();
+    if (!req) return -ENOMEM;
+
+    int ret = atomic_add_plane_props(req, surface);
+    if (ret >= 0) {
+        ret = drmModeAtomicCommit(drm_fd, req, 0, nullptr);
+        if (ret) {
+            ret = drmModeAtomicCommit(drm_fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+        }
+    }
+    drmModeAtomicFree(req);
+    return ret;
+}
 
 static int drm_set_crtc(const drm_surface* surface) {
-  uint32_t fb_id = surface ? surface->fb_id : 0;
-  uint32_t* connectors = surface ? &main_monitor_connector->connector_id : nullptr;
-  int connector_count = surface ? 1 : 0;
-  drmModeModeInfo* mode = surface ? &main_monitor_crtc->mode : nullptr;
+    uint32_t fb_id = surface ? surface->fb_id : 0;
+    uint32_t* connectors = surface ? &main_monitor_connector->connector_id : nullptr;
+    int connector_count = surface ? 1 : 0;
+    drmModeModeInfo* mode = surface ? &main_monitor_crtc->mode : nullptr;
 
-  return drmModeSetCrtc(drm_fd, main_monitor_crtc->crtc_id, fb_id, 0, 0,
-                        connectors, connector_count, mode);
+    return drmModeSetCrtc(drm_fd, main_monitor_crtc->crtc_id, fb_id, 0, 0,
+                          connectors, connector_count, mode);
 }
 
 static void drm_blank(minui_backend* backend __unused, bool blank) {
-  if (blank == current_blank_state)
-    return;
+    if (blank == current_blank_state) return;
 
-  int ret = drm_set_crtc(blank ? nullptr : drm_surfaces[current_buffer]);
-  if (!ret) {
-    current_blank_state = blank;
-  } else {
-    printf("drmModeSetCrtc %s failed, ret=%d errno=%d (%s)\n",
-           blank ? "blank" : "unblank", ret, errno, strerror(errno));
-  }
+    int ret = -1;
+    if (use_atomic) {
+        ret = atomic_commit_modeset(blank ? nullptr : drm_surfaces[current_buffer], !blank);
+        if (ret) {
+            drm_log("atomic blank(%d) failed ret=%d errno=%d (%s), trying SetCrtc\n",
+                    blank, ret, errno, strerror(errno));
+            ret = drm_set_crtc(blank ? nullptr : drm_surfaces[current_buffer]);
+        }
+    } else {
+        ret = drm_set_crtc(blank ? nullptr : drm_surfaces[current_buffer]);
+    }
+
+    if (!ret) {
+        current_blank_state = blank;
+    } else {
+        drm_log("drm_blank(%d) failed ret=%d errno=%d (%s)\n",
+                blank, ret, errno, strerror(errno));
+    }
 }
 
-static void drm_destroy_surface(struct drm_surface *surface) {
-    if(!surface) return;
+static void drm_destroy_surface(drm_surface* surface) {
+    if (!surface) return;
 
     if (surface->base.data) {
         munmap(surface->base.data, surface->base.row_bytes * surface->base.height);
     }
-
     if (surface->fb_id) {
-        int ret = drmModeRmFB(drm_fd, surface->fb_id);
-        if (ret) {
-            printf("drmModeRmFB failed ret=%d\n", ret);
-        }
+        drmModeRmFB(drm_fd, surface->fb_id);
     }
-
     if (surface->handle) {
         drm_gem_close gem_close = {};
         gem_close.handle = surface->handle;
-
-        int ret = drmIoctl(drm_fd, DRM_IOCTL_GEM_CLOSE, &gem_close);
-        if (ret) {
-            printf("DRM_IOCTL_GEM_CLOSE failed ret=%d\n", ret);
-        }
+        drmIoctl(drm_fd, DRM_IOCTL_GEM_CLOSE, &gem_close);
     }
-
     free(surface);
 }
 
 static int drm_format_to_bpp(uint32_t format) {
-    switch(format) {
+    switch (format) {
         case DRM_FORMAT_ABGR8888:
         case DRM_FORMAT_BGRA8888:
         case DRM_FORMAT_RGBX8888:
@@ -396,42 +314,32 @@ static int drm_format_to_bpp(uint32_t format) {
         case DRM_FORMAT_RGB565:
             return 16;
         default:
-            printf("Unknown format %d\n", format);
             return 32;
     }
 }
 
-static drm_surface *drm_create_surface(int width, int height) {
+static drm_surface* drm_create_surface(int width, int height) {
     uint32_t format;
     __u32 base_format;
-    int ret;
 
     drm_surface* surface = static_cast<drm_surface*>(calloc(1, sizeof(*surface)));
-    if (!surface) {
-        printf("Can't allocate memory\n");
-        return nullptr;
-    }
+    if (!surface) return nullptr;
 
 #if defined(RECOVERY_ABGR)
     format = DRM_FORMAT_RGBA8888;
     base_format = GGL_PIXEL_FORMAT_RGBA_8888;
-    printf("setting DRM_FORMAT_RGBA8888 and GGL_PIXEL_FORMAT_RGBA_8888\n");
 #elif defined(RECOVERY_BGRA)
     format = DRM_FORMAT_ARGB8888;
     base_format = GGL_PIXEL_FORMAT_RGBA_8888;
-    printf("setting DRM_FORMAT_ARGB8888 and GGL_PIXEL_FORMAT_RGBA_8888\n");
 #elif defined(RECOVERY_RGBA)
     format = DRM_FORMAT_ABGR8888;
     base_format = GGL_PIXEL_FORMAT_BGRA_8888;
-    printf("setting DRM_FORMAT_ABGR8888 and GGL_PIXEL_FORMAT_BGRA_8888, GGL_PIXEL_FORMAT may not match!\n");
 #elif defined(RECOVERY_RGBX)
     format = DRM_FORMAT_XBGR8888;
     base_format = GGL_PIXEL_FORMAT_RGBA_8888;
-    printf("setting DRM_FORMAT_XBGR8888 and GGL_PIXEL_FORMAT_RGBA_8888\n");
 #else
     format = DRM_FORMAT_RGB565;
-    base_format = GGL_PIXEL_FORMAT_BGRA_8888;
-    printf("setting DRM_FORMAT_RGB565 and GGL_PIXEL_FORMAT_RGB_565\n");
+    base_format = GGL_PIXEL_FORMAT_RGB_565;
 #endif
 
     drm_mode_create_dumb create_dumb = {};
@@ -440,36 +348,33 @@ static drm_surface *drm_create_surface(int width, int height) {
     create_dumb.bpp = drm_format_to_bpp(format);
     create_dumb.flags = 0;
 
-    ret = drmIoctl(drm_fd, DRM_IOCTL_MODE_CREATE_DUMB, &create_dumb);
+    int ret = drmIoctl(drm_fd, DRM_IOCTL_MODE_CREATE_DUMB, &create_dumb);
     if (ret) {
-        printf("DRM_IOCTL_MODE_CREATE_DUMB failed ret=%d\n",ret);
+        drm_log("CREATE_DUMB failed ret=%d errno=%d (%s)\n", ret, errno, strerror(errno));
         drm_destroy_surface(surface);
         return nullptr;
     }
     surface->handle = create_dumb.handle;
 
-    uint32_t handles[4], pitches[4], offsets[4];
+    uint32_t handles[4] = {surface->handle, 0, 0, 0};
+    uint32_t pitches[4] = {create_dumb.pitch, 0, 0, 0};
+    uint32_t offsets[4] = {0, 0, 0, 0};
 
-    handles[0] = surface->handle;
-    pitches[0] = create_dumb.pitch;
-    offsets[0] = 0;
-
-    ret = drmModeAddFB2(drm_fd, width, height,
-            format, handles, pitches, offsets,
-            &(surface->fb_id), 0);
+    ret = drmModeAddFB2(drm_fd, width, height, format, handles, pitches, offsets, &surface->fb_id, 0);
     if (ret) {
-        printf("drmModeAddFB2 failed ret=%d\n", ret);
+        drm_log("drmModeAddFB2(0x%08x) failed ret=%d errno=%d (%s)\n",
+                format, ret, errno, strerror(errno));
         drm_destroy_surface(surface);
         return nullptr;
     }
 
-    struct drm_mode_map_dumb map_dumb = {};
+    drm_mode_map_dumb map_dumb = {};
     map_dumb.handle = create_dumb.handle;
     ret = drmIoctl(drm_fd, DRM_IOCTL_MODE_MAP_DUMB, &map_dumb);
     if (ret) {
-        printf("DRM_IOCTL_MODE_MAP_DUMB failed ret=%d\n",ret);
+        drm_log("MAP_DUMB failed ret=%d errno=%d (%s)\n", ret, errno, strerror(errno));
         drm_destroy_surface(surface);
-        return nullptr;;
+        return nullptr;
     }
 
     surface->base.height = height;
@@ -477,314 +382,293 @@ static drm_surface *drm_create_surface(int width, int height) {
     surface->base.row_bytes = create_dumb.pitch;
     surface->base.pixel_bytes = create_dumb.bpp / 8;
     surface->base.format = base_format;
-    surface->base.data = (unsigned char*)
-                         mmap(nullptr,
-                              surface->base.height * surface->base.row_bytes,
-                              PROT_READ | PROT_WRITE, MAP_SHARED,
-                              drm_fd, map_dumb.offset);
+    surface->base.data = static_cast<unsigned char*>(
+        mmap(nullptr, surface->base.height * surface->base.row_bytes,
+             PROT_READ | PROT_WRITE, MAP_SHARED, drm_fd, map_dumb.offset));
     if (surface->base.data == MAP_FAILED) {
-        printf("mmap() failed");
+        surface->base.data = nullptr;
+        drm_log("mmap failed errno=%d (%s)\n", errno, strerror(errno));
         drm_destroy_surface(surface);
         return nullptr;
     }
 
+    memset(surface->base.data, 0, surface->base.height * surface->base.row_bytes);
     return surface;
 }
 
-static drmModeCrtc *find_crtc_for_connector(int fd,
-                            drmModeRes *resources,
-                            drmModeConnector *connector) {
-    drmModeEncoder *encoder;
-    /*
-     * Find the encoder. If we already have one, just use it.
-     */
-    if (connector->encoder_id) {
-        encoder = drmModeGetEncoder(fd, connector->encoder_id);
-    }
-    else {
-        encoder = nullptr;
-    }
-
-    int32_t crtc;
-    if (encoder && encoder->crtc_id) {
-        crtc = encoder->crtc_id;
-        drmModeFreeEncoder(encoder);
-        return drmModeGetCrtc(fd, crtc);
-    }
-
-    /*
-     * Didn't find anything, try to find a crtc and encoder combo.
-     */
-    crtc = -1;
+static drmModeCrtc* find_crtc_for_connector(int fd, drmModeRes* resources,
+                                            drmModeConnector* connector, int* out_index) {
     for (int i = 0; i < connector->count_encoders; i++) {
-        encoder = drmModeGetEncoder(fd, connector->encoders[i]);
+        drmModeEncoder* encoder = drmModeGetEncoder(fd, connector->encoders[i]);
+        if (!encoder) continue;
 
-        if (encoder) {
-            for (int j = 0; j < resources->count_crtcs; j++) {
-                if (!(encoder->possible_crtcs & (1 << j)))
-                    continue;
-                crtc = resources->crtcs[j];
-                break;
-            }
-            if (crtc >= 0) {
+        for (int j = 0; j < resources->count_crtcs; j++) {
+            if (encoder->possible_crtcs & (1u << j)) {
+                drmModeCrtc* crtc = drmModeGetCrtc(fd, resources->crtcs[j]);
                 drmModeFreeEncoder(encoder);
-                return drmModeGetCrtc(fd, crtc);
+                if (crtc) {
+                    if (out_index) *out_index = j;
+                    return crtc;
+                }
             }
         }
+        drmModeFreeEncoder(encoder);
     }
     return nullptr;
 }
 
-static drmModeConnector *find_used_connector_by_type(int fd,
-                                 drmModeRes *resources,
-                                 unsigned type) {
+static drmModeConnector* find_used_connector_by_type(int fd, drmModeRes* resources, unsigned type) {
     for (int i = 0; i < resources->count_connectors; i++) {
         drmModeConnector* connector = drmModeGetConnector(fd, resources->connectors[i]);
-        if (connector) {
-            if ((connector->connector_type == type) &&
-                    (connector->connection == DRM_MODE_CONNECTED) &&
-                    (connector->count_modes > 0))
-                return connector;
-
-            drmModeFreeConnector(connector);
+        if (!connector) continue;
+        if (connector->connector_type == type &&
+            connector->connection == DRM_MODE_CONNECTED &&
+            connector->count_modes > 0) {
+            return connector;
         }
+        drmModeFreeConnector(connector);
     }
     return nullptr;
 }
 
-static drmModeConnector *find_first_connected_connector(int fd,
-                             drmModeRes *resources) {
+static drmModeConnector* find_first_connected_connector(int fd, drmModeRes* resources) {
     for (int i = 0; i < resources->count_connectors; i++) {
         drmModeConnector* connector = drmModeGetConnector(fd, resources->connectors[i]);
-        if (connector) {
-            if ((connector->count_modes > 0) &&
-                    (connector->connection == DRM_MODE_CONNECTED))
-                return connector;
-
-            drmModeFreeConnector(connector);
+        if (!connector) continue;
+        if (connector->connection == DRM_MODE_CONNECTED && connector->count_modes > 0) {
+            return connector;
         }
+        drmModeFreeConnector(connector);
     }
     return nullptr;
 }
 
-static drmModeConnector *find_main_monitor(int fd, drmModeRes *resources,
-        uint32_t *mode_index) {
-    /* Look for LVDS/eDP/DSI connectors. Those are the main screens. */
-    unsigned kConnectorPriority[] = {
+static drmModeConnector* find_main_monitor(int fd, drmModeRes* resources, uint32_t* mode_index) {
+    static const unsigned kConnectorPriority[] = {
+        DRM_MODE_CONNECTOR_DSI,
         DRM_MODE_CONNECTOR_LVDS,
         DRM_MODE_CONNECTOR_eDP,
-        DRM_MODE_CONNECTOR_DSI,
+        DRM_MODE_CONNECTOR_VIRTUAL,
+        DRM_MODE_CONNECTOR_HDMIA,
+        DRM_MODE_CONNECTOR_HDMIB,
     };
 
-    drmModeConnector *main_monitor_connector = nullptr;
-    unsigned i = 0;
-    do {
-        main_monitor_connector = find_used_connector_by_type(fd,
-                                         resources,
-                                         kConnectorPriority[i]);
-        i++;
-    } while (!main_monitor_connector && i < ARRAY_SIZE(kConnectorPriority));
-
-    /* If we didn't find a connector, grab the first one that is connected. */
-    if (!main_monitor_connector)
-        main_monitor_connector =
-                find_first_connected_connector(fd, resources);
-
-    /* If we still didn't find a connector, give up and return. */
-    if (!main_monitor_connector)
-        return nullptr;
+    drmModeConnector* connector = nullptr;
+    for (size_t i = 0; i < ARRAY_SIZE(kConnectorPriority); i++) {
+        connector = find_used_connector_by_type(fd, resources, kConnectorPriority[i]);
+        if (connector) break;
+    }
+    if (!connector) connector = find_first_connected_connector(fd, resources);
+    if (!connector) return nullptr;
 
     *mode_index = 0;
-    for (int modes = 0; modes < main_monitor_connector->count_modes; modes++) {
-        if (main_monitor_connector->modes[modes].type &
-                DRM_MODE_TYPE_PREFERRED) {
-            *mode_index = modes;
+    for (int m = 0; m < connector->count_modes; m++) {
+        if (connector->modes[m].type & DRM_MODE_TYPE_PREFERRED) {
+            *mode_index = m;
             break;
         }
     }
-
-    return main_monitor_connector;
+    return connector;
 }
 
-static void disable_non_main_crtcs(int fd,
-                    drmModeRes *resources,
-                    drmModeCrtc* main_crtc) {
-  for (int i = 0; i < resources->count_connectors; i++) {
-    drmModeConnector* connector = drmModeGetConnector(fd, resources->connectors[i]);
-    if (!connector)
-      continue;
-
-    drmModeCrtc* crtc = find_crtc_for_connector(fd, resources, connector);
-    if (crtc && crtc->crtc_id != main_crtc->crtc_id) {
-      int ret = drmModeSetCrtc(fd, crtc->crtc_id, 0, 0, 0, nullptr, 0, nullptr);
-      if (ret)
-        printf("drmModeSetCrtc disable non-main crtc failed, ret=%d errno=%d (%s)\n",
-               ret, errno, strerror(errno));
+static void disable_non_main_crtcs(int fd, drmModeRes* resources, drmModeCrtc* main_crtc) {
+    for (int i = 0; i < resources->count_connectors; i++) {
+        drmModeConnector* connector = drmModeGetConnector(fd, resources->connectors[i]);
+        if (!connector) continue;
+        if (connector->connector_id == main_monitor_connector->connector_id) {
+            drmModeFreeConnector(connector);
+            continue;
+        }
+        drmModeCrtc* crtc = find_crtc_for_connector(fd, resources, connector, nullptr);
+        if (crtc && crtc->crtc_id != main_crtc->crtc_id) {
+            drmModeSetCrtc(fd, crtc->crtc_id, 0, 0, 0, nullptr, 0, nullptr);
+        }
+        if (crtc) drmModeFreeCrtc(crtc);
+        drmModeFreeConnector(connector);
     }
-
-    if (crtc)
-      drmModeFreeCrtc(crtc);
-    drmModeFreeConnector(connector);
-  }
 }
 
 static void page_flip_complete(int fd __unused, unsigned int sequence __unused,
                                unsigned int tv_sec __unused, unsigned int tv_usec __unused,
                                void* user_data) {
-  *static_cast<bool*>(user_data) = false;
+    *static_cast<bool*>(user_data) = false;
 }
 
 static void update_plane_fb() {
-  bool ongoing_flip = true;
-  int ret = drmModePageFlip(drm_fd, main_monitor_crtc->crtc_id,
-                            drm_surfaces[current_buffer]->fb_id,
-                            DRM_MODE_PAGE_FLIP_EVENT, &ongoing_flip);
-  if (ret) {
-    printf("drmModePageFlip failed, ret=%d errno=%d (%s); falling back to drmModeSetCrtc\n",
-           ret, errno, strerror(errno));
-    ret = drm_set_crtc(drm_surfaces[current_buffer]);
-    if (ret)
-      printf("drmModeSetCrtc flip fallback failed, ret=%d errno=%d (%s)\n",
-             ret, errno, strerror(errno));
-    return;
-  }
-
-  while (ongoing_flip) {
-    pollfd fds = {
-      .fd = drm_fd,
-      .events = POLLIN,
-    };
-
-    ret = poll(&fds, 1, -1);
-    if (ret < 0 || !(fds.revents & POLLIN)) {
-      printf("poll on drm fd failed, ret=%d errno=%d (%s)\n", ret, errno, strerror(errno));
-      break;
+    if (use_atomic) {
+        int ret = atomic_commit_flip(drm_surfaces[current_buffer]);
+        if (!ret) return;
+        drm_log("atomic flip failed ret=%d errno=%d (%s), falling back to SetCrtc\n",
+                ret, errno, strerror(errno));
     }
 
-    drmEventContext evctx = {
-      .version = DRM_EVENT_CONTEXT_VERSION,
-      .page_flip_handler = page_flip_complete,
-    };
-
-    ret = drmHandleEvent(drm_fd, &evctx);
+    bool ongoing_flip = true;
+    int ret = drmModePageFlip(drm_fd, main_monitor_crtc->crtc_id,
+                              drm_surfaces[current_buffer]->fb_id,
+                              DRM_MODE_PAGE_FLIP_EVENT, &ongoing_flip);
     if (ret) {
-      printf("drmHandleEvent failed, ret=%d errno=%d (%s)\n", ret, errno, strerror(errno));
-      break;
+        (void)drm_set_crtc(drm_surfaces[current_buffer]);
+        return;
     }
-  }
+
+    // Bounded wait so a driver that swallows page-flip events can never freeze recovery.
+    pollfd fds = {.fd = drm_fd, .events = POLLIN};
+    ret = poll(&fds, 1, 100);
+    if (ret > 0 && (fds.revents & POLLIN)) {
+        drmEventContext evctx = {
+            .version = DRM_EVENT_CONTEXT_VERSION,
+            .page_flip_handler = page_flip_complete,
+        };
+        drmHandleEvent(drm_fd, &evctx);
+    } else {
+        (void)drm_set_crtc(drm_surfaces[current_buffer]);
+    }
 }
 
 static GRSurface* drm_init(minui_backend* backend __unused) {
-  drmModeRes* res = nullptr;
+    drmModeRes* res = nullptr;
 
-  /* Consider DRM devices in order. */
-  for (int i = 0; i < DRM_MAX_MINOR; i++) {
-    char* dev_name;
-    int ret = asprintf(&dev_name, DRM_DEV_NAME, DRM_DIR_NAME, i);
-    if (ret < 0) continue;
+    for (int i = 0; i < DRM_MAX_MINOR; i++) {
+        char* dev_name = nullptr;
+        if (asprintf(&dev_name, DRM_DEV_NAME, DRM_DIR_NAME, i) < 0) continue;
 
-    drm_fd = open(dev_name, O_RDWR, 0);
-    free(dev_name);
-    if (drm_fd < 0) continue;
+        drm_fd = open(dev_name, O_RDWR | O_CLOEXEC, 0);
+        if (drm_fd < 0) {
+            free(dev_name);
+            continue;
+        }
 
-    uint64_t cap = 0;
-    /* We need dumb buffers. */
-    ret = drmGetCap(drm_fd, DRM_CAP_DUMB_BUFFER, &cap);
-    if (ret || cap == 0) {
-      close(drm_fd);
-      continue;
+        uint64_t cap = 0;
+        if (drmGetCap(drm_fd, DRM_CAP_DUMB_BUFFER, &cap) || cap == 0) {
+            free(dev_name);
+            close(drm_fd);
+            drm_fd = -1;
+            continue;
+        }
 
+        res = drmModeGetResources(drm_fd);
+        if (!res) {
+            free(dev_name);
+            close(drm_fd);
+            drm_fd = -1;
+            continue;
+        }
+
+        if (res->count_crtcs > 0 && res->count_connectors > 0) {
+            drmModeConnector* probe = find_first_connected_connector(drm_fd, res);
+            if (probe) {
+                drmModeFreeConnector(probe);
+                drm_log("opened %s\n", dev_name);
+                free(dev_name);
+                break;
+            }
+        }
+
+        free(dev_name);
+        drmModeFreeResources(res);
+        close(drm_fd);
+        drm_fd = -1;
+        res = nullptr;
     }
-    res = drmModeGetResources(drm_fd);
-    if (!res) {
-      close(drm_fd);
-      continue;
+
+    if (drm_fd < 0 || !res) {
+        drm_log("cannot find/open a drm device\n");
+        return nullptr;
     }
 
-    /* Use this device if it has at least one connected monitor. */
-    if (res->count_crtcs > 0 && res->count_connectors > 0) {
-      if (find_first_connected_connector(drm_fd, res)) break;
+    int uni_ret = drmSetClientCap(drm_fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+    int ato_ret = drmSetClientCap(drm_fd, DRM_CLIENT_CAP_ATOMIC, 1);
+    bool atomic_cap = (uni_ret == 0 && ato_ret == 0);
+    drm_log("client caps: universal_planes=%d atomic=%d\n", uni_ret, ato_ret);
+
+    uint32_t selected_mode = 0;
+    main_monitor_connector = find_main_monitor(drm_fd, res, &selected_mode);
+    if (!main_monitor_connector) {
+        drm_log("main_monitor_connector not found\n");
+        drmModeFreeResources(res);
+        close(drm_fd);
+        drm_fd = -1;
+        return nullptr;
     }
+
+    main_monitor_crtc = find_crtc_for_connector(drm_fd, res, main_monitor_connector, &main_crtc_index);
+    if (!main_monitor_crtc) {
+        drm_log("main_monitor_crtc not found\n");
+        drmModeFreeConnector(main_monitor_connector);
+        main_monitor_connector = nullptr;
+        drmModeFreeResources(res);
+        close(drm_fd);
+        drm_fd = -1;
+        return nullptr;
+    }
+
+    disable_non_main_crtcs(drm_fd, res, main_monitor_crtc);
+    main_monitor_crtc->mode = main_monitor_connector->modes[selected_mode];
+    int width = main_monitor_crtc->mode.hdisplay;
+    int height = main_monitor_crtc->mode.vdisplay;
+    drm_log("mode %dx%d@%u\n", width, height, main_monitor_crtc->mode.vrefresh);
 
     drmModeFreeResources(res);
-    close(drm_fd);
-    res = nullptr;
-  }
 
-  if (drm_fd < 0 || res == nullptr) {
-    perror("cannot find/open a drm device");
-    return nullptr;
-  }
+    drm_surfaces[0] = drm_create_surface(width, height);
+    drm_surfaces[1] = drm_create_surface(width, height);
+    if (!drm_surfaces[0] || !drm_surfaces[1]) {
+        drm_destroy_surface(drm_surfaces[0]);
+        drm_destroy_surface(drm_surfaces[1]);
+        drm_surfaces[0] = drm_surfaces[1] = nullptr;
+        close(drm_fd);
+        drm_fd = -1;
+        return nullptr;
+    }
 
-  uint32_t selected_mode;
-  main_monitor_connector = find_main_monitor(drm_fd, res, &selected_mode);
+    draw_buf = static_cast<GRSurface*>(malloc(sizeof(GRSurface)));
+    if (!draw_buf) {
+        drm_destroy_surface(drm_surfaces[0]);
+        drm_destroy_surface(drm_surfaces[1]);
+        drm_surfaces[0] = drm_surfaces[1] = nullptr;
+        close(drm_fd);
+        drm_fd = -1;
+        return nullptr;
+    }
 
-  if (!main_monitor_connector) {
-    printf("main_monitor_connector not found\n");
-    drmModeFreeResources(res);
-    close(drm_fd);
-    return nullptr;
-  }
+    memcpy(draw_buf, &drm_surfaces[0]->base, sizeof(GRSurface));
+    draw_buf->data = static_cast<unsigned char*>(calloc(draw_buf->height * draw_buf->row_bytes, 1));
+    if (!draw_buf->data) {
+        free(draw_buf);
+        draw_buf = nullptr;
+        drm_destroy_surface(drm_surfaces[0]);
+        drm_destroy_surface(drm_surfaces[1]);
+        drm_surfaces[0] = drm_surfaces[1] = nullptr;
+        close(drm_fd);
+        drm_fd = -1;
+        return nullptr;
+    }
 
-  main_monitor_crtc = find_crtc_for_connector(drm_fd, res, main_monitor_connector);
+    use_atomic = false;
+    if (atomic_cap && find_primary_plane()) {
+        if (drmModeCreatePropertyBlob(drm_fd, &main_monitor_crtc->mode,
+                                      sizeof(main_monitor_crtc->mode), &mode_blob_id) == 0) {
+            use_atomic = true;
+        } else {
+            drm_log("CreatePropertyBlob failed errno=%d (%s)\n", errno, strerror(errno));
+        }
+    }
 
-  if (!main_monitor_crtc) {
-    printf("main_monitor_crtc not found\n");
-    drmModeFreeResources(res);
-    close(drm_fd);
-    return nullptr;
-  }
+    current_buffer = 0;
+    current_blank_state = true;
+    drm_blank(nullptr, false);
+    if (current_blank_state && use_atomic) {
+        drm_log("atomic enable failed, switching permanently to legacy SetCrtc\n");
+        use_atomic = false;
+        drm_blank(nullptr, false);
+    }
 
-  disable_non_main_crtcs(drm_fd, res, main_monitor_crtc);
-
-  main_monitor_crtc->mode = main_monitor_connector->modes[selected_mode];
-
-  int width = main_monitor_crtc->mode.hdisplay;
-  int height = main_monitor_crtc->mode.vdisplay;
-
-  printf("width: %d, height: %d\n", width, height);
-
-  drmModeFreeResources(res);
-
-  drm_surfaces[0] = drm_create_surface(width, height);
-  drm_surfaces[1] = drm_create_surface(width, height);
-  if (!drm_surfaces[0] || !drm_surfaces[1]) {
-    drm_destroy_surface(drm_surfaces[0]);
-    drm_destroy_surface(drm_surfaces[1]);
-    close(drm_fd);
-    return nullptr;
-  }
-
-  draw_buf = (GRSurface *)malloc(sizeof(GRSurface));
-  if (!draw_buf) {
-    printf("failed to alloc draw_buf\n");
-    drm_destroy_surface(drm_surfaces[0]);
-    drm_destroy_surface(drm_surfaces[1]);
-    close(drm_fd);
-    return nullptr;
-  }
-
-  memcpy(draw_buf, &drm_surfaces[0]->base, sizeof(GRSurface));
-  draw_buf->data = (unsigned char *)calloc(draw_buf->height * draw_buf->row_bytes, 1);
-  if (!draw_buf->data) {
-    printf("failed to alloc draw_buf surface\n");
-    free(draw_buf);
-    drm_destroy_surface(drm_surfaces[0]);
-    drm_destroy_surface(drm_surfaces[1]);
-    close(drm_fd);
-    return nullptr;
-  }
-
-  current_buffer = 0;
-
-  drm_blank(nullptr, false);
-
-  return draw_buf;
+    return draw_buf;
 }
 
 static GRSurface* drm_flip(minui_backend* backend __unused) {
     memcpy(drm_surfaces[current_buffer]->base.data,
-            draw_buf->data, draw_buf->height * draw_buf->row_bytes);
+           draw_buf->data, draw_buf->height * draw_buf->row_bytes);
     update_plane_fb();
     current_buffer = 1 - current_buffer;
     return draw_buf;
@@ -792,10 +676,30 @@ static GRSurface* drm_flip(minui_backend* backend __unused) {
 
 static void drm_exit(minui_backend* backend __unused) {
     drm_blank(nullptr, true);
+    if (mode_blob_id && drm_fd >= 0) {
+        drmModeDestroyPropertyBlob(drm_fd, mode_blob_id);
+        mode_blob_id = 0;
+    }
     drm_destroy_surface(drm_surfaces[0]);
     drm_destroy_surface(drm_surfaces[1]);
-    close(drm_fd);
-    drm_fd = -1;
+    drm_surfaces[0] = drm_surfaces[1] = nullptr;
+    if (draw_buf) {
+        free(draw_buf->data);
+        free(draw_buf);
+        draw_buf = nullptr;
+    }
+    if (main_monitor_crtc) {
+        drmModeFreeCrtc(main_monitor_crtc);
+        main_monitor_crtc = nullptr;
+    }
+    if (main_monitor_connector) {
+        drmModeFreeConnector(main_monitor_connector);
+        main_monitor_connector = nullptr;
+    }
+    if (drm_fd >= 0) {
+        close(drm_fd);
+        drm_fd = -1;
+    }
 }
 
 static minui_backend drm_backend = {

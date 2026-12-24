@@ -17,15 +17,28 @@ on property:crypto.ready=1 && property:servicemanager.ready=true
     # Advertise stock A17 OS version and patch levels before Rust KeyMint
     # initializes so rollback-resistant metadata key blobs validate cleanly.
     # NOTE: vendor_boot (A17.0.5.0) = 2026-11-01; system_a (A17.0.4.0) = 2026-10-01.
-    exec_start set-keymint-props
+    exec_start set-keymint-os-version
+    exec_start set-keymint-os-patch
+    exec_start set-keymint-vendor-patch
 
     start vendor.keymint-unisoc
     start vendor.gatekeeper_default
 
-service set-keymint-props /system/bin/sh -c "\
-    /system/bin/resetprop ro.build.version.release 17; \
-    /system/bin/resetprop ro.build.version.security_patch 2026-11-01; \
-    /system/bin/resetprop ro.vendor.build.security_patch 2026-11-05"
+service set-keymint-os-version /system/bin/resetprop ro.build.version.release 17
+    user root
+    group root
+    disabled
+    oneshot
+    seclabel u:r:recovery:s0
+
+service set-keymint-os-patch /system/bin/resetprop ro.build.version.security_patch 2026-11-01
+    user root
+    group root
+    disabled
+    oneshot
+    seclabel u:r:recovery:s0
+
+service set-keymint-vendor-patch /system/bin/resetprop ro.vendor.build.security_patch 2026-11-05
     user root
     group root
     disabled
