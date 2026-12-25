@@ -1,0 +1,144 @@
+diff --git a/data.cpp b/data.cpp
+index feb58ff7..2f9266d6 100644
+--- a/data.cpp
++++ b/data.cpp
+@@ -284,11 +284,10 @@ int DataManager::SaveValues()
+ 	if (mBackingFile.empty())
+ 		return -1;
+ 
+-	//string mount_path = GetSettingsStoragePath();
+-	//PartitionManager.Mount_By_Path(mount_path.c_str(), 1);
++	string mount_path = GetSettingsStoragePath();
++	PartitionManager.Mount_By_Path(mount_path.c_str(), 1);
+ 
+-	//mPersist.SetFile(mBackingFile);
+-	mPersist.SetFile(string(TW_PERSIST_DIR) + "/" + TW_SETTINGS_FILE);
++	mPersist.SetFile(mBackingFile);
+ 	mPersist.SetFileVersion(FILE_VERSION);
+ 	pthread_mutex_lock(&m_valuesLock);
+ 	mPersist.SaveValues();
+@@ -1119,20 +1118,17 @@ void DataManager::ReadSettingsFile(void)
+ {
+ #ifndef TW_OEM_BUILD
+ 	// Load up the values for TWRP - Sleep to let the card be ready
+-	//char mkdir_path[255], settings_file[255];
+-	char settings_file[255];
++	char mkdir_path[255], settings_file[255];
+ 	int is_enc, has_data_media;
+ 
+ 	GetValue(TW_IS_ENCRYPTED, is_enc);
+ 	GetValue(TW_HAS_DATA_MEDIA, has_data_media);
+ 
+-	//memset(mkdir_path, 0, sizeof(mkdir_path));
++	memset(mkdir_path, 0, sizeof(mkdir_path));
+ 	memset(settings_file, 0, sizeof(settings_file));
+-	//sprintf(mkdir_path, "%s%s", GetSettingsStoragePath().c_str(), GetStrValue(TW_RECOVERY_NAME).c_str());
+-	//sprintf(settings_file, "%s%s", mkdir_path, TW_SETTINGS_FILE);
+-	sprintf(settings_file, "%s/%s", TW_PERSIST_DIR, TW_SETTINGS_FILE);
++	sprintf(mkdir_path, "%s%s", GetSettingsStoragePath().c_str(), GetStrValue(TW_RECOVERY_NAME).c_str());
++	sprintf(settings_file, "%s%s", mkdir_path, TW_SETTINGS_FILE);
+ 
+-	/*
+ 	if (!PartitionManager.Mount_Settings_Storage(false))
+ 	{
+ 		usleep(500000);
+@@ -1141,7 +1137,6 @@ void DataManager::ReadSettingsFile(void)
+ 	}
+ 
+ 	mkdir(mkdir_path, 0777);
+-	*/
+ 
+ 	LOGINFO("Attempt to load settings from settings file...\n");
+ 	LoadValues(settings_file);
+@@ -1177,5 +1172,5 @@ void DataManager::Vibrate(const string& varName)
+ void DataManager::LoadTWRPFolderInfo(void)
+ {
+ 	SetValue(TW_RECOVERY_FOLDER_VAR, TWFunc::Check_For_TwrpFolder());
+-	mBackingFile = string(TW_PERSIST_DIR) + '/' + TW_SETTINGS_FILE;
++	mBackingFile = GetSettingsStoragePath() + GetStrValue(TW_RECOVERY_NAME) + TW_SETTINGS_FILE;
+ }
+diff --git a/infomanager.cpp b/infomanager.cpp
+index a9be6731..275c70c6 100644
+--- a/infomanager.cpp
++++ b/infomanager.cpp
+@@ -24,8 +24,6 @@
+ #include "infomanager.hpp"
+ #include "twcommon.h"
+ #include "partitions.hpp"
+-#include "twrp-functions.hpp"
+-#include "variables.h"
+ #include "set_metadata.h"
+ 
+ using namespace std;
+@@ -61,28 +59,13 @@ void InfoManager::Clear(void) {
+ 	mValues.clear();
+ }
+ 
+-static bool twPersistFirstMounted = false;
+-
+-void twPersistMount(void) {
+-	twPersistFirstMounted = PartitionManager.Is_Mounted_By_Path(TW_PERSIST_DIR);
+-	if (!twPersistFirstMounted) PartitionManager.Mount_By_Path(TW_PERSIST_DIR, false);
+-}
+-
+-void twPersistUnMount(void) {
+-	if (!twPersistFirstMounted) PartitionManager.UnMount_By_Path(TW_PERSIST_DIR, false);
+-}
+-
+ int InfoManager::LoadValues(void) {
+ 	string str;
+ 
+-	twPersistMount();
+-	if (!TWFunc::Path_Exists(string(TW_PERSIST_DIR))) mkdir(TW_PERSIST_DIR, 0777);
+-
+ 	// Read in the file, if possible
+ 	FILE* in = fopen(File.c_str(), "rb");
+ 	if (!in) {
+ 		LOGINFO("InfoManager file '%s' not found.\n", File.c_str());
+-		twPersistUnMount();
+ 		return -1;
+ 	} else {
+ 		LOGINFO("InfoManager loading from '%s'.\n", File.c_str());
+@@ -125,10 +108,8 @@ int InfoManager::LoadValues(void) {
+ 			mValues.insert(make_pair(Name, Value));
+ 		}
+ 	}
+-	twPersistUnMount();
+ error:
+ 	fclose(in);
+-	twPersistUnMount();
+ 	return 0;
+ }
+ 
+@@ -136,8 +117,7 @@ int InfoManager::SaveValues(void) {
+ 	if (File.empty())
+ 		return -1;
+ 
+-	//PartitionManager.Mount_By_Path(File, true);
+-	twPersistMount();
++	PartitionManager.Mount_By_Path(File, true);
+ 	LOGINFO("InfoManager saving '%s'\n", File.c_str());
+ 	FILE* out = fopen(File.c_str(), "wb");
+ 	if (!out)
+@@ -158,7 +138,6 @@ int InfoManager::SaveValues(void) {
+ 	}
+ 	fclose(out);
+ 	tw_set_default_metadata(File.c_str());
+-	twPersistUnMount();
+ 	return 0;
+ }
+ 
+diff --git a/variables.h b/variables.h
+index 9d439ecd..8f7d64fd 100755
+--- a/variables.h
++++ b/variables.h
+@@ -19,8 +19,7 @@
+ 
+ #define TW_MAIN_VERSION_STR       "3.7.1_16"
+ #define TW_VERSION_STR TW_MAIN_VERSION_STR TW_DEVICE_VERSION
+-#define TW_PERSIST_DIR              "/persist/TWRP"
+-#define TW_SETTINGS_FILE            ".twrp_settings"
++#define TW_SETTINGS_FILE            ".twrps"
+ #define TW_RECOVERY_NAME            "TWRP"
+ #define TW_DEFAULT_RECOVERY_FOLDER  "/" TW_RECOVERY_NAME
+ #define TW_STORAGE_PATH             "/data/recovery/"

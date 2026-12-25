@@ -28,22 +28,13 @@ on init
     mount functionfs mtp /dev/usb-ffs/mtp uid=2000,gid=2000
 
     setprop sys.usb.configfs 1
-    setprop sys.usb.controller musb-hdrc.0.auto
-    start dump_logs
+    setprop sys.usb.controller musb-hdrc.1.auto
 
 on boot
     setprop sys.usb.configfs 1
-    setprop sys.usb.controller musb-hdrc.0.auto
+    setprop sys.usb.controller musb-hdrc.1.auto
     start adbd
     start usb_udc_watch
-    start dump_logs
-
-service dump_logs /system/bin/sh /system/bin/dump_logs.sh
-    user root
-    group root system
-    disabled
-    oneshot
-    seclabel u:r:recovery:s0
 
 service usb_udc_watch /system/bin/sh /system/bin/usb_udc_watch.sh
     user root
