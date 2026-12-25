@@ -34,6 +34,14 @@ on boot
     setprop sys.usb.configfs 1
     setprop sys.usb.controller musb-hdrc.0.auto
     start adbd
+    start usb_udc_watch
+
+service usb_udc_watch /system/bin/sh /system/bin/usb_udc_watch.sh
+    user root
+    group root
+    disabled
+    oneshot
+    seclabel u:r:recovery:s0
 
 on property:sys.usb.config=none && property:sys.usb.configfs=1
     write /config/usb_gadget/g1/UDC "none"
