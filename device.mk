@@ -56,7 +56,8 @@ PRODUCT_PACKAGES += \
 # Helpers invoked by init.recovery.common.rc and init.recovery.usb.rc
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/recovery/root/system/bin/create_splloader_dual_slot_byname_path.sh:recovery/root/system/bin/create_splloader_dual_slot_byname_path.sh \
-    $(LOCAL_PATH)/recovery/root/system/bin/usb_udc_watch.sh:recovery/root/system/bin/usb_udc_watch.sh
+    $(LOCAL_PATH)/recovery/root/system/bin/usb_udc_watch.sh:recovery/root/system/bin/usb_udc_watch.sh \
+    $(LOCAL_PATH)/recovery/root/system/bin/dump_logs.sh:recovery/root/system/bin/dump_logs.sh
 
 # Prebuilt A17 crypto HALs, Unisoc AIDL bootctl, vendor libraries, firmware, and VINTF manifests
 PRODUCT_COPY_FILES += \
